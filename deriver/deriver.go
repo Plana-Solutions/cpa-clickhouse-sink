@@ -14,17 +14,23 @@ import (
 	"github.com/Plana-Solutions/cpa-clickhouse-sink/redact"
 )
 
-const epoch = "1970-01-01 00:00:00.000000000"
+const (
+	epoch = "1970-01-01 00:00:00.000000000"
+	// defaultMaxBodyBytes caps single-row materialization so one huge request
+	// cannot OOM-kill the deriver container or wedge the backlog on code 241.
+	defaultMaxBodyBytes uint64 = 40 << 20
+)
 
 // deriver turns raw requests into request_facts rows.
 type deriver struct {
-	ch         *clickhouse
-	db         string
-	batchSize  int
-	batchBytes int
-	maxRows    int
-	redactor   *redact.Redactor
-	log        *slog.Logger
+	ch           *clickhouse
+	db           string
+	batchSize    int
+	batchBytes   int
+	maxRows      int
+	maxBodyBytes uint64
+	redactor     *redact.Redactor
+	log          *slog.Logger
 	// extract is extract.Extract; tests replace it to inject a poison row.
 	extract func(extract.Row, bool) extract.Facts
 	// checkpointed is the last watermark this process wrote, so an idle pass
@@ -33,7 +39,7 @@ type deriver struct {
 }
 
 func newDeriver(ch *clickhouse, db string, log *slog.Logger, r *redact.Redactor) *deriver {
-	return &deriver{ch: ch, db: db, batchSize: 16, batchBytes: 8 << 20, maxRows: 512, log: log, extract: extract.Extract, redactor: r}
+	return &deriver{ch: ch, db: db, batchSize: 16, batchBytes: 8 << 20, maxRows: 512, maxBodyBytes: defaultMaxBodyBytes, log: log, extract: extract.Extract, redactor: r}
 }
 
 // setup creates the derived table and views.
@@ -125,36 +131,11 @@ func (d *deriver) runWindow(ctx context.Context, lower, upper string, limit int,
 		cursorTS, cursorID = lastScanned.IngestedAt, lastScanned.RequestID
 		for len(candidates) > 0 {
 			batch := bodyBatch(candidates[:min(d.batchSize, len(candidates))], d.batchBytes)
-			ids := make([]string, len(batch))
-			for i, c := range batch {
-				ids[i] = c.RequestID
+			facts, err := d.deriveBatch(ctx, batch)
+			if err != nil && len(batch) > 1 && isMemoryLimitError(err) {
+				batch = batch[:1]
+				facts, err = d.deriveBatch(ctx, batch)
 			}
-			var facts []any
-			seen := map[string]bool{}
-			err := d.fetch(ctx, ids, func(r extract.Row) error {
-				if r.BodyIncomplete {
-					f := extract.Unparseable(r, "body incomplete")
-					f.ParseStatus = "body_incomplete"
-					redactFacts(d.redactor, &f)
-					facts = append(facts, toFactsRow(f))
-					return nil
-				}
-				conv := extract.Conversation(r)
-				prior := seen[conv]
-				if !prior && conv != "" {
-					known, err := d.knownConversations(ctx, []string{conv})
-					if err != nil {
-						return err
-					}
-					prior = known[conv]
-				}
-				f := d.safeExtract(r, prior)
-				if f.ConversationID != "" {
-					seen[f.ConversationID] = true
-				}
-				facts = append(facts, toFactsRow(f))
-				return nil
-			})
 			if err != nil {
 				return total, fmt.Errorf("bodies: %w", err)
 			}
@@ -227,8 +208,107 @@ func (d *deriver) watermark(ctx context.Context) (string, error) {
 // candidate contains only scheduling metadata. Bodies never enter the sort.
 type candidate struct {
 	RequestID  string `json:"request_id"`
+	StartedAt  string `json:"started_at"`
 	IngestedAt string `json:"ingested_at"`
 	Bytes      uint64 `json:"bytes"`
+}
+
+func startedRange(rows []candidate) (string, string) {
+	var minTS, maxTS string
+	for _, r := range rows {
+		if r.StartedAt == "" {
+			continue
+		}
+		if minTS == "" || r.StartedAt < minTS {
+			minTS = r.StartedAt
+		}
+		if maxTS == "" || r.StartedAt > maxTS {
+			maxTS = r.StartedAt
+		}
+	}
+	return minTS, maxTS
+}
+
+func isMemoryLimitError(err error) bool {
+	var ch *chError
+	if errors.As(err, &ch) {
+		if m := chCode.FindStringSubmatch(ch.msg); m != nil && m[1] == "241" {
+			return true
+		}
+	}
+	var stream *bodystore.StreamError
+	return errors.As(err, &stream) && stream.Code == 241
+}
+
+func (d *deriver) deriveBatch(ctx context.Context, batch []candidate) ([]any, error) {
+	if len(batch) == 1 && d.maxBodyBytes > 0 && batch[0].Bytes > d.maxBodyBytes {
+		return d.deriveOversized(ctx, batch[0])
+	}
+	ids := make([]string, len(batch))
+	for i, c := range batch {
+		ids[i] = c.RequestID
+	}
+	minTS, maxTS := startedRange(batch)
+	var facts []any
+	seen := map[string]bool{}
+	var cbErr error
+	err := d.fetchInRange(ctx, ids, minTS, maxTS, func(r extract.Row) error {
+		if r.BodyIncomplete {
+			f := extract.Unparseable(r, "body incomplete")
+			f.ParseStatus = "body_incomplete"
+			redactFacts(d.redactor, &f)
+			facts = append(facts, toFactsRow(f))
+			return nil
+		}
+		conv := extract.Conversation(r)
+		prior := seen[conv]
+		if !prior && conv != "" {
+			known, err := d.knownConversations(ctx, []string{conv})
+			if err != nil {
+				cbErr = err
+				return err
+			}
+			prior = known[conv]
+		}
+		f := d.safeExtract(r, prior)
+		if f.ConversationID != "" {
+			seen[f.ConversationID] = true
+		}
+		facts = append(facts, toFactsRow(f))
+		return nil
+	})
+	if err != nil && cbErr == nil && len(batch) == 1 && isMemoryLimitError(err) {
+		return d.deriveOversized(ctx, batch[0])
+	}
+	return facts, err
+}
+
+func (d *deriver) deriveOversized(ctx context.Context, c candidate) ([]any, error) {
+	params := map[string]string{"id": c.RequestID}
+	where := `request_id = {id:String}`
+	if c.StartedAt != "" {
+		params["ts"] = c.StartedAt
+		where = `started_at = {ts:DateTime64(9, 'UTC')} AND ` + where
+	}
+	q := `SELECT request_id, trace_id, started_at, ingested_at,
+ duration_ms, path, source_format, model, stream, outcome, status_code, error,
+ request_headers, redaction_count
+FROM ` + d.db + `.requests PREWHERE ` + where + `
+ORDER BY body_sha256=repeat(char(0),32) LIMIT 1
+SETTINGS max_threads=1, max_block_size=1`
+	var rows []extract.Row
+	if err := selectRows(ctx, d.ch, q, params, func(r extract.Row) { rows = append(rows, r) }); err != nil {
+		return nil, err
+	}
+	if len(rows) == 0 {
+		return nil, fmt.Errorf("oversized request %s not found", c.RequestID)
+	}
+	r := rows[0]
+	d.log.Warn("body too large, storing metadata-only facts", "request_id", r.RequestID, "bytes", c.Bytes)
+	f := extract.Unparseable(r, "body too large")
+	f.ParseStatus = "body_too_large"
+	redactFacts(d.redactor, &f)
+	return []any{toFactsRow(f)}, nil
 }
 
 func bodyBatch(rows []candidate, budget int) []candidate {
@@ -246,7 +326,7 @@ func (d *deriver) candidates(ctx context.Context, lower, upper, cursorTS, cursor
 	q := `WITH (SELECT min(ingested_at) + INTERVAL 1 HOUR FROM ` + d.db + `.requests
  WHERE ingested_at >= {lower:DateTime64(9, 'UTC')} AND ingested_at < {upper:DateTime64(9, 'UTC')}
  AND (ingested_at, request_id) > ({cts:DateTime64(9, 'UTC')}, {cid:String})) AS window_upper
-SELECT DISTINCT request_id, ingested_at
+SELECT DISTINCT request_id, started_at, ingested_at
 FROM ` + d.db + `.requests
 WHERE ingested_at >= {lower:DateTime64(9, 'UTC')} AND ingested_at < {upper:DateTime64(9, 'UTC')}
  AND ingested_at < window_upper
@@ -263,8 +343,15 @@ ORDER BY ingested_at, request_id LIMIT {limit:UInt32} SETTINGS max_threads=1`
 	for i, r := range rows {
 		ids[i] = r.RequestID
 	}
+	minTS, maxTS := startedRange(rows)
+	factsQ := "SELECT DISTINCT request_id FROM " + d.db + ".request_facts WHERE request_id IN {ids:Array(String)}"
+	factsParams := map[string]string{"ids": chArray(ids)}
+	if minTS != "" && maxTS != "" {
+		factsQ = "SELECT DISTINCT request_id FROM " + d.db + ".request_facts WHERE started_at >= {min_ts:DateTime64(9, 'UTC')} AND started_at <= {max_ts:DateTime64(9, 'UTC')} AND request_id IN {ids:Array(String)}"
+		factsParams["min_ts"], factsParams["max_ts"] = minTS, maxTS
+	}
 	known := map[string]bool{}
-	err = selectRows(ctx, d.ch, "SELECT DISTINCT request_id FROM "+d.db+".request_facts WHERE request_id IN {ids:Array(String)}", map[string]string{"ids": chArray(ids)}, func(r candidate) { known[r.RequestID] = true })
+	err = selectRows(ctx, d.ch, factsQ, factsParams, func(r candidate) { known[r.RequestID] = true })
 	if err != nil {
 		return nil, nil, err
 	}
@@ -282,8 +369,15 @@ ORDER BY ingested_at, request_id LIMIT {limit:UInt32} SETTINGS max_threads=1`
 	if len(rows) == 0 {
 		return rows, &last, nil
 	}
+	minTS, maxTS = startedRange(rows)
+	sizesWhere := `request_id IN {ids:Array(String)}`
+	sizesParams := map[string]string{"ids": chArray(ids)}
+	if minTS != "" && maxTS != "" {
+		sizesWhere = `started_at >= {min_ts:DateTime64(9, 'UTC')} AND started_at <= {max_ts:DateTime64(9, 'UTC')} AND ` + sizesWhere
+		sizesParams["min_ts"], sizesParams["max_ts"] = minTS, maxTS
+	}
 	sizes := map[string]uint64{}
-	err = selectRows(ctx, d.ch, `SELECT request_id, body_len+length(request_body)+length(response_body)+arraySum(arrayMap(x -> length(x),response_chunks))+length(toJSONString(request_headers))+length(error) AS bytes FROM `+d.db+`.requests PREWHERE request_id IN {ids:Array(String)} SETTINGS max_threads=1, max_block_size=1, preferred_block_size_bytes=1048576`, map[string]string{"ids": chArray(ids)}, func(r candidate) { sizes[r.RequestID] = r.Bytes })
+	err = selectRows(ctx, d.ch, `SELECT request_id, body_len+length(request_body)+length(response_body)+arraySum(arrayMap(x -> length(x),response_chunks))+length(toJSONString(request_headers))+length(error) AS bytes FROM `+d.db+`.requests PREWHERE `+sizesWhere+` SETTINGS max_threads=1, max_block_size=1, preferred_block_size_bytes=1048576`, sizesParams, func(r candidate) { sizes[r.RequestID] = r.Bytes })
 	for i := range rows {
 		rows[i].Bytes = sizes[rows[i].RequestID]
 	}
@@ -297,14 +391,24 @@ func (d *deriver) bodyReader() bodystore.Reader {
 }
 
 func (d *deriver) fetch(ctx context.Context, ids []string, fn func(extract.Row) error) error {
-	blobs, err := d.bodyReader().Load(ctx, ids)
+	return d.fetchInRange(ctx, ids, "", "", fn)
+}
+
+func (d *deriver) fetchInRange(ctx context.Context, ids []string, minTS, maxTS string, fn func(extract.Row) error) error {
+	blobs, err := d.bodyReader().LoadInRange(ctx, ids, minTS, maxTS)
 	if err != nil {
 		return err
+	}
+	where := `request_id IN {ids:Array(String)}`
+	params := map[string]string{"ids": chArray(ids)}
+	if minTS != "" && maxTS != "" {
+		where = `started_at >= {min_ts:DateTime64(9, 'UTC')} AND started_at <= {max_ts:DateTime64(9, 'UTC')} AND ` + where
+		params["min_ts"], params["max_ts"] = minTS, maxTS
 	}
 	q := `SELECT * FROM (SELECT request_id, trace_id, started_at, ingested_at,
  duration_ms, path, source_format, model, stream, outcome, status_code, error,
  request_headers, response_body, response_chunks, redaction_count, ` + bodystore.Projection + `
-FROM ` + d.db + `.requests PREWHERE request_id IN {ids:Array(String)}
+FROM ` + d.db + `.requests PREWHERE ` + where + `
 ORDER BY body_sha256=repeat(char(0),32) LIMIT 1 BY request_id)
 ORDER BY ingested_at,request_id
 SETTINGS max_threads=1, max_block_size=1, preferred_block_size_bytes=1048576`
@@ -316,7 +420,7 @@ SETTINGS max_threads=1, max_block_size=1, preferred_block_size_bytes=1048576`
 	for _, id := range ids {
 		pending[id] = true
 	}
-	err = streamRows(ctx, d.ch, q, map[string]string{"ids": chArray(ids)}, func(r stored) error {
+	err = streamRows(ctx, d.ch, q, params, func(r stored) error {
 		if !pending[r.RequestID] {
 			return fmt.Errorf("unexpected or duplicate request id in body batch")
 		}

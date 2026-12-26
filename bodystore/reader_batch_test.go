@@ -67,3 +67,27 @@ func TestSkeletonBatchDoesNotUseInline(t *testing.T) {
 		t.Fatal("skeleton verification used inline bytes", err)
 	}
 }
+
+func TestLoadInRangeUsesStartedAtAndBlockLimits(t *testing.T) {
+	var gotQuery string
+	var gotParams map[string]string
+	reader := Reader{Database: "cliproxy", Query: func(ctx context.Context, q string, p map[string]string) (io.ReadCloser, error) {
+		gotQuery = q
+		gotParams = p
+		return io.NopCloser(strings.NewReader("")), nil
+	}}
+	minTS := "2026-12-01 17:39:21.000000000"
+	maxTS := "2026-12-01 17:40:21.000000000"
+	if _, err := reader.LoadInRange(context.Background(), []string{"id-1"}, minTS, maxTS); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(gotQuery, "started_at>={min_ts:DateTime64(9,'UTC')} AND started_at<={max_ts:DateTime64(9,'UTC')}") {
+		t.Fatalf("missing started_at bounds in query: %s", gotQuery)
+	}
+	if !strings.Contains(gotQuery, "max_block_size=1, preferred_block_size_bytes=1048576") {
+		t.Fatalf("missing block size limits in query: %s", gotQuery)
+	}
+	if gotParams["min_ts"] != minTS || gotParams["max_ts"] != maxTS {
+		t.Fatalf("unexpected params: %v", gotParams)
+	}
+}

@@ -102,16 +102,28 @@ func (r Reader) readInline(ctx context.Context, predicate string, params map[str
 
 // Load fetches only the distinct items referenced by this bounded batch.
 func (r Reader) Load(ctx context.Context, ids []string) (map[Key][]byte, error) {
+	return r.LoadInRange(ctx, ids, "", "")
+}
+
+// LoadInRange fetches only the distinct items referenced by this bounded batch,
+// narrowing the requests lookup by started_at when both bounds are provided.
+func (r Reader) LoadInRange(ctx context.Context, ids []string, minStartedAt, maxStartedAt string) (map[Key][]byte, error) {
 	vals := make([]string, len(ids))
 	for i, id := range ids {
 		vals[i] = "'" + strings.NewReplacer(`\`, `\\`, `'`, `\'`).Replace(id) + "'"
 	}
-	return r.load(ctx, `request_id IN {ids:Array(String)}`, map[string]string{"ids": "[" + strings.Join(vals, ",") + "]"})
+	params := map[string]string{"ids": "[" + strings.Join(vals, ",") + "]"}
+	predicate := `request_id IN {ids:Array(String)}`
+	if minStartedAt != "" && maxStartedAt != "" {
+		params["min_ts"], params["max_ts"] = minStartedAt, maxStartedAt
+		predicate = `started_at>={min_ts:DateTime64(9,'UTC')} AND started_at<={max_ts:DateTime64(9,'UTC')} AND ` + predicate
+	}
+	return r.load(ctx, predicate, params)
 }
 
 func (r Reader) load(ctx context.Context, predicate string, params map[string]string) (map[Key][]byte, error) {
 	rc, err := r.Query(ctx, `SELECT lineage, hex(hash) AS hash_hex, base64Encode(data) AS data FROM `+r.Database+`.body_blobs
- PREWHERE (lineage,hash) IN (SELECT lineage,arrayJoin(body_refs) FROM `+r.Database+`.requests PREWHERE `+predicate+`) LIMIT 1 BY lineage,hash SETTINGS max_threads=1 FORMAT JSONEachRow`, params)
+ PREWHERE (lineage,hash) IN (SELECT lineage,arrayJoin(body_refs) FROM `+r.Database+`.requests PREWHERE `+predicate+`) LIMIT 1 BY lineage,hash SETTINGS max_threads=1, max_block_size=1, preferred_block_size_bytes=1048576 FORMAT JSONEachRow`, params)
 	if err != nil {
 		return nil, err
 	}

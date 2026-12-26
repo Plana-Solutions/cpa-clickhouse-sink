@@ -566,3 +566,135 @@ func TestBacklogCheckpointAdvancesOverDerivedRows(t *testing.T) {
 		t.Fatalf("idle pass wrote a checkpoint: %s rows, want %s", got, rows)
 	}
 }
+
+func TestIsMemoryLimitError(t *testing.T) {
+	if !isMemoryLimitError(&chError{status: 500, msg: "Code: 241. DB::Exception: Query memory limit exceeded (MEMORY_LIMIT_EXCEEDED) (version 25.8)"}) {
+		t.Fatal("missed HTTP 500 code 241")
+	}
+	if !isMemoryLimitError(&bodystore.StreamError{Code: 241}) {
+		t.Fatal("missed stream code 241")
+	}
+	if isMemoryLimitError(&chError{status: 500, msg: "Code: 159. Timeout"}) {
+		t.Fatal("misclassified code 159")
+	}
+	if isMemoryLimitError(errors.New("other")) {
+		t.Fatal("misclassified generic error")
+	}
+}
+
+func TestStartedAtBoundsAndOversizedBodyFallback(t *testing.T) {
+	tsBig := "2026-12-01 17:39:21.000000000"
+	ingBig := "2026-12-01 17:40:47.000000000"
+	tsOOM := "2026-12-01 17:40:10.000000000"
+	ingOOM := "2026-12-01 17:41:45.000000000"
+	tsOK := "2026-12-01 17:41:00.000000000"
+	ingOK := "2026-12-01 17:42:00.000000000"
+
+	var insertedFacts []factsRow
+	var insertedProgress []string
+	var blobQueries []string
+	var sawFactsBound, sawSizesBound, sawFetchBound bool
+	var servedCandidates bool
+
+	ch := newClickHouse("http://localhost", "", "")
+	ch.http.Transport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		bodyBytes, _ := io.ReadAll(r.Body)
+		sql := string(bodyBytes)
+		if q := r.URL.Query().Get("query"); q != "" {
+			if strings.Contains(q, "INSERT INTO cliproxy.request_facts") {
+				dec := json.NewDecoder(strings.NewReader(sql))
+				for {
+					var f factsRow
+					if err := dec.Decode(&f); err == io.EOF {
+						break
+					} else if err != nil {
+						t.Fatalf("decode inserted fact: %v", err)
+					}
+					insertedFacts = append(insertedFacts, f)
+				}
+			} else if strings.Contains(q, "INSERT INTO cliproxy.deriver_progress") {
+				var p struct {
+					IngestedAt string `json:"ingested_at"`
+				}
+				_ = json.Unmarshal(bodyBytes, &p)
+				insertedProgress = append(insertedProgress, p.IngestedAt)
+			}
+			return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(""))}, nil
+		}
+
+		switch {
+		case strings.Contains(sql, "SELECT DISTINCT request_id, started_at, ingested_at"):
+			if servedCandidates {
+				return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(""))}, nil
+			}
+			servedCandidates = true
+			out := fmt.Sprintf(
+				`{"request_id":"req-big","started_at":%q,"ingested_at":%q}`+"\n"+
+					`{"request_id":"req-oom","started_at":%q,"ingested_at":%q}`+"\n"+
+					`{"request_id":"req-ok","started_at":%q,"ingested_at":%q}`+"\n",
+				tsBig, ingBig, tsOOM, ingOOM, tsOK, ingOK,
+			)
+			return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(out))}, nil
+		case strings.Contains(sql, "FROM cliproxy.request_facts WHERE"):
+			if strings.Contains(sql, "started_at >= {min_ts:") && strings.Contains(sql, "started_at <= {max_ts:") {
+				sawFactsBound = true
+			}
+			return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(""))}, nil
+		case strings.Contains(sql, "AS bytes FROM cliproxy.requests"):
+			if strings.Contains(sql, "started_at >= {min_ts:") && strings.Contains(sql, "started_at <= {max_ts:") {
+				sawSizesBound = true
+			}
+			out := `{"request_id":"req-big","bytes":75000000}` + "\n" +
+				`{"request_id":"req-oom","bytes":2000}` + "\n" +
+				`{"request_id":"req-ok","bytes":1000}` + "\n"
+			return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(out))}, nil
+		case strings.Contains(sql, "FROM cliproxy.body_blobs"):
+			ids := r.URL.Query().Get("param_ids")
+			blobQueries = append(blobQueries, ids)
+			if strings.Contains(ids, "req-big") {
+				t.Fatalf("oversized req-big should never query body_blobs: %s", ids)
+			}
+			if strings.Contains(ids, "req-oom") {
+				return &http.Response{StatusCode: 500, Body: io.NopCloser(strings.NewReader("Code: 241. DB::Exception: Query memory limit exceeded (MEMORY_LIMIT_EXCEEDED) (version 25.8.33.6 (official build))"))}, nil
+			}
+			return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(""))}, nil
+		case strings.Contains(sql, "PREWHERE started_at = {ts:") && strings.Contains(sql, "request_id = {id:String}"):
+			id := r.URL.Query().Get("param_id")
+			ts := tsBig
+			ing := ingBig
+			if id == "req-oom" {
+				ts, ing = tsOOM, ingOOM
+			}
+			out := fmt.Sprintf(`{"request_id":%q,"started_at":%q,"ingested_at":%q,"model":"claude-opus-5-5","path":"/v1/messages","source_format":"claude","outcome":"succeeded","status_code":200,"request_headers":{"user-agent":"claude-cli/1.0"}}`+"\n", id, ts, ing)
+			return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(out))}, nil
+		case strings.Contains(sql, "base64Encode(request_body) AS body_inline"):
+			if strings.Contains(sql, "started_at >= {min_ts:") && strings.Contains(sql, "started_at <= {max_ts:") {
+				sawFetchBound = true
+			}
+			out := fmt.Sprintf(`{"request_id":"req-ok","started_at":%q,"ingested_at":%q,"model":"claude-opus-5-5","path":"/v1/messages","source_format":"claude","outcome":"succeeded","status_code":200,"body_inline":"","body_sha":%q}`+"\n", tsOK, ingOK, strings.Repeat("0", 64))
+			return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(out))}, nil
+		default:
+			t.Fatalf("unexpected query: %s", sql)
+			return nil, nil
+		}
+	})
+
+	d := newDeriver(ch, "cliproxy", slog.New(slog.NewTextHandler(io.Discard, nil)), testRedactor(t))
+	n, err := d.runWindow(context.Background(), epoch, "2026-12-26 00:00:00.000000000", 16, true)
+	if err != nil || n != 3 {
+		t.Fatalf("runWindow = %d, %v; want 3, nil", n, err)
+	}
+	if !sawFactsBound || !sawSizesBound || !sawFetchBound {
+		t.Fatalf("missing started_at bounds: facts=%v sizes=%v fetch=%v", sawFactsBound, sawSizesBound, sawFetchBound)
+	}
+	gotStatus := map[string]string{}
+	for _, f := range insertedFacts {
+		gotStatus[f.RequestID] = f.ParseStatus
+	}
+	if gotStatus["req-big"] != "body_too_large" || gotStatus["req-oom"] != "body_too_large" || gotStatus["req-ok"] != "empty" {
+		t.Fatalf("unexpected parse_status map: %v (blobQueries=%v)", gotStatus, blobQueries)
+	}
+	if len(insertedProgress) == 0 || insertedProgress[len(insertedProgress)-1] != ingOK {
+		t.Fatalf("checkpoint did not advance to %s: %v", ingOK, insertedProgress)
+	}
+}
