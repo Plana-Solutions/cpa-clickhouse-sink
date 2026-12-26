@@ -391,7 +391,10 @@ func expandFiles(files []string) []string {
 			continue
 		}
 		for _, e := range entries {
-			if !e.IsDir() {
+			// CPA stores its binary cache beside OAuth files. The plain-text
+			// fallback would turn arbitrary database records into secret patterns.
+			// Explicitly listed files still follow the normal parsing rules.
+			if !e.IsDir() && e.Name() != "kv.db" {
 				out = append(out, filepath.Join(f, e.Name()))
 			}
 		}

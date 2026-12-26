@@ -233,3 +233,29 @@ func TestRequestReplacerCachesBodySegments(t *testing.T) {
 		t.Errorf("cached segments after turn 2 = %d, want 4 (only the new message)", len(r.segments))
 	}
 }
+
+func TestAuthDirectorySkipsCPACache(t *testing.T) {
+	dir := t.TempDir()
+	cache := filepath.Join(dir, "kv.db")
+	const noise = "binary-cache-record-not-a-secret"
+	for name, value := range map[string]string{
+		"kv.db":      noise + "\n",
+		"oauth.json": `{"access_token":"` + knownToken + `"}`,
+		"extra.txt":  envSecret,
+	} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(value), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	r := mustNew(t)
+	r.Configure([]string{dir}, nil)
+	body := strings.Join([]string{noise, knownToken, knownToken[:18], envSecret}, " ")
+	got := r.NewRequestReplacer(body, nil).Apply(body, NewResult())
+	if !strings.Contains(got, noise) || strings.Contains(got, knownToken[:18]) || strings.Contains(got, envSecret) {
+		t.Fatalf("unexpected directory redaction: %q", got)
+	}
+	r.Configure([]string{cache}, nil)
+	if r.NewRequestReplacer(noise, nil).Apply(noise, NewResult()) == noise {
+		t.Fatal("explicit file was ignored")
+	}
+}

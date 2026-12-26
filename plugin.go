@@ -19,6 +19,8 @@ const (
 	// on after-auth interception and on stream payload chunks; newer hosts
 	// accept older plugin schemas.
 	schemaVersion = 7
+	// Newer hosts can omit redundant request copies on response callbacks.
+	responseOmitSchema = 13
 
 	defaultURL      = "http://clickhouse:8123"
 	defaultDatabase = "cliproxy"
@@ -115,12 +117,15 @@ const registration = `{
     "request_lifecycle_plugin": true,
     "response_interceptor": true,
     "response_stream_interceptor": true,
+    "response_interceptor_omit_request_bodies": %t,
+    "stream_chunk_omit_request_bodies_on_header_init": %t,
     "usage_plugin": true
   }
 }`
 
 type lifecycleRequest struct {
-	ConfigYAML []byte `json:"config_yaml"`
+	ConfigYAML    []byte `json:"config_yaml"`
+	SchemaVersion uint32 `json:"schema_version"`
 }
 
 // plugin holds the process-wide state. The host keeps the library loaded for
@@ -201,7 +206,14 @@ func (p *plugin) handle(method string, request []byte) (json.RawMessage, error) 
 		if errConfigure := p.configure(req.ConfigYAML); errConfigure != nil {
 			return nil, errConfigure
 		}
-		return json.RawMessage(fmt.Sprintf(registration, schemaVersion, pluginName, pluginVersion, defaultURL, defaultDatabase, defaultUser)), nil
+		// begin already keeps the original request. The response and chunk
+		// hooks only consume response bytes, headers and the request ID.
+		version := schemaVersion
+		omit := req.SchemaVersion >= responseOmitSchema
+		if omit {
+			version = responseOmitSchema
+		}
+		return json.RawMessage(fmt.Sprintf(registration, version, pluginName, pluginVersion, defaultURL, defaultDatabase, defaultUser, omit, omit)), nil
 
 	case "plugin.quiesce":
 		if s := p.currentSink(); s != nil {

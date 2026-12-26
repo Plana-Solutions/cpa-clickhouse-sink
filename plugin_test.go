@@ -369,3 +369,35 @@ func TestRegistrationIsValidJSON(t *testing.T) {
 		t.Errorf("registration = %+v", reg)
 	}
 }
+
+func TestOmitDuplicateRequestCopies(t *testing.T) {
+	p := &plugin{capture: newCapture()}
+	defer p.shutdown()
+	for _, tc := range []struct {
+		method     string
+		host, want int
+	}{
+		{"plugin.register", 12, 7}, {"plugin.reconfigure", 13, 13}, {"plugin.register", 16, 13}, {"plugin.reconfigure", 7, 7},
+	} {
+		body, _ := json.Marshal(map[string]int{"schema_version": tc.host})
+		raw, err := p.handle(tc.method, body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var reg struct {
+			Version int             `json:"schema_version"`
+			Caps    map[string]bool `json:"capabilities"`
+		}
+		if err := json.Unmarshal(raw, &reg); err != nil {
+			t.Fatal(err)
+		}
+		if reg.Version != tc.want || reg.Caps["request_interceptor_omit_body_before"] || !reg.Caps["request_interceptor"] || !reg.Caps["response_interceptor"] || !reg.Caps["response_stream_interceptor"] {
+			t.Fatalf("host %d: %+v", tc.host, reg)
+		}
+		for _, k := range []string{"response_interceptor_omit_request_bodies", "stream_chunk_omit_request_bodies_on_header_init"} {
+			if reg.Caps[k] != (tc.want >= 13) {
+				t.Fatalf("host %d: %s=%v", tc.host, k, reg.Caps[k])
+			}
+		}
+	}
+}

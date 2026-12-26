@@ -4,7 +4,9 @@ This repository starts with `plugins/clickhouse-sink` from
 api-token/Cli-Proxy-API-Management-Center at commit
 `60b5048e8d1827902b73ed506ef39764d7a8cdf0`.
 The upstream MIT license and attribution are retained in LICENSE and README.md.
-The plugin id remains `clickhouse-sink` and its host schema remains 7.
+The plugin id remains `clickhouse-sink` and negotiates schema 13 when available, falling back to schema 7 on older hosts.
+The sink captures the original request before authentication. Schema 13 skips
+redundant prompt copies on response and stream header callbacks.
 
 Plana changes are the module import paths, release metadata, ARM64 release automation,
 and `CLICKHOUSE_PASSWORD_FILE` support in the deriver. Capture and redaction keep the host contract. Optional lossless item storage, dual-format reads, and migration are described in [BODY_STORAGE.md](BODY_STORAGE.md).
@@ -18,9 +20,9 @@ https://raw.githubusercontent.com/Plana-Solutions/cpa-clickhouse-sink/main/regis
 ```
 
 Refresh the store. Select **ClickHouse Sink (Plana ARM64)** from
-`Plana-Solutions/cpa-clickhouse-sink`, version `0.1.0-plana.14`.
+`Plana-Solutions/cpa-clickhouse-sink`, version `0.1.0-plana.16`.
 The release ZIP contains `clickhouse-sink.so`. Its name is
-`clickhouse-sink_0.1.0-plana.14_linux_arm64.zip`.
+`clickhouse-sink_0.1.0-plana.16_linux_arm64.zip`.
 `checksums.txt` lists ZIP hashes with bare filenames for CPA's installer.
 `SHA256SUMS` covers all other assets and `checksums.txt`.
 The deriver is a separate linux/arm64 binary. Building or publishing does not deploy it.
